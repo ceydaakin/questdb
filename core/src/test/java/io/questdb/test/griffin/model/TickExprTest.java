@@ -6710,6 +6710,44 @@ public class TickExprTest {
     }
 
     @Test
+    public void testIsoWeekTimeListBracket() throws SqlException {
+        // a week before a time list expands to its days, as a month does
+        assertImpreciseEquivalence("[2024-W01T[09:00]]", "[2024-01-[01..07]T[09:00]]");
+        assertImpreciseEquivalence("[2024-W01T[09:00,10:00]]", "[2024-01-[01..07]T[09:00,10:00]]");
+        assertImpreciseEquivalence("[2024-W01T[09:00]@Europe/London]", "[2024-01-[01..07]T[09:00]@Europe/London]");
+        assertImpreciseEquivalence("[2024-W01T[09:00];1h]", "[2024-01-[01..07]T[09:00];1h]");
+        assertImpreciseEquivalence("[2024-W01T[09:00]#workday]", "[2024-01-[01..05]T[09:00]]");
+        // 2020-W53 is Mon 2020-12-28 to Sun 2021-01-03
+        assertImpreciseEquivalence("[2020-W53T[09:00]]", "[2020-12-[28..31]T[09:00], 2021-01-[01..03]T[09:00]]");
+    }
+
+    @Test
+    public void testIsoWeekTimeListBracketDateVariableList() throws SqlException {
+        // 2024-W01 is Mon Jan 1 to Sun Jan 7; $today is Jan 9
+        assertBracketIntervalWithNow(
+                "[{lo=2024-01-01T09:00:00.000000Z, hi=2024-01-01T09:00:59.999999Z}"
+                        + ",{lo=2024-01-02T09:00:00.000000Z, hi=2024-01-02T09:00:59.999999Z}"
+                        + ",{lo=2024-01-03T09:00:00.000000Z, hi=2024-01-03T09:00:59.999999Z}"
+                        + ",{lo=2024-01-04T09:00:00.000000Z, hi=2024-01-04T09:00:59.999999Z}"
+                        + ",{lo=2024-01-05T09:00:00.000000Z, hi=2024-01-05T09:00:59.999999Z}"
+                        + ",{lo=2024-01-06T09:00:00.000000Z, hi=2024-01-06T09:00:59.999999Z}"
+                        + ",{lo=2024-01-07T09:00:00.000000Z, hi=2024-01-07T09:00:59.999999Z}"
+                        + ",{lo=2024-01-09T00:00:00.000000Z, hi=2024-01-09T23:59:59.999999Z}]",
+                "[2024-W01T[09:00], $today]",
+                "2024-01-09T10:00:00.000000Z"
+        );
+        // the compiled form of a literal agrees with the parser
+        assertCompiledTickExprWithNow("[2024-W01T[09:00,10:00], $today]", "2024-01-09T10:00:00.000000Z");
+    }
+
+    @Test
+    public void testIsoWeekTimeListBracketInvalidWeek() {
+        // 2024 has 52 weeks
+        assertBracketIntervalError("[2024-W53T[09:00]]", "Invalid date");
+        assertBracketIntervalError("[2024-W00T[09:00]]", "Invalid date");
+    }
+
+    @Test
     public void testIsoWeekInvalidDay() {
         // Day of week must be 1-7
         assertBracketIntervalError("2024-W01-0", "Invalid date");

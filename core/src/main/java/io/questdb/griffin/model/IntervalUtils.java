@@ -3798,6 +3798,19 @@ public final class IntervalUtils {
         // Parse the imprecise date from sink[0..afterPrefixLen-1] (before 'T')
         int dateEnd = afterPrefixLen - 1; // Position of 'T'
         long packed = parseMonthLevelDate(sink, 0, dateEnd);
+        if (packed < 0 && isIsoWeekDate(sink, startLen, dateEnd)) {
+            // ISO week YYYY-Www: append -1..-7, the days of the week, which
+            // the parser validates along with the week number
+            for (int d = 1; d <= 7; d++) {
+                sink.clear(dateEnd);
+                sink.put('-').put(d).put('T');
+                expandTimeListBracket(timestampDriver, configuration, seq,
+                        bracketStart, bracketEnd, fullLim, errorPos, out,
+                        sink, sink.length(),
+                        globalTzSeq, globalTzLo, globalTzHi, pendingDayFilter);
+            }
+            return;
+        }
         if (packed < 0) {
             // Not a recognized month-level date — fall back to normal expansion
             expandTimeListBracket(timestampDriver, configuration, seq,
@@ -4268,6 +4281,19 @@ public final class IntervalUtils {
      * @param bracketEnd   position of the closing ']'
      * @return true if this is a time list bracket, false if it's numeric expansion
      */
+    /**
+     * Checks whether {@code seq[lo, hi)} has the ISO week shape {@code YYYY-Www}: one
+     * hyphen, followed by {@code W}. The date parser validates the digits and the week
+     * number later.
+     */
+    private static boolean isIsoWeekDate(CharSequence seq, int lo, int hi) {
+        int hyphenPos = Chars.indexOf(seq, lo, hi, '-');
+        return hyphenPos > lo
+                && hyphenPos + 1 < hi
+                && seq.charAt(hyphenPos + 1) == 'W'
+                && Chars.indexOf(seq, hyphenPos + 1, hi, '-') < 0;
+    }
+
     private static boolean isTimeListBracket(CharSequence seq, int bracketStart, int bracketEnd) {
         for (int i = bracketStart + 1; i < bracketEnd; i++) {
             if (seq.charAt(i) == ':') {
