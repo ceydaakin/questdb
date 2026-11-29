@@ -3519,6 +3519,11 @@ public final class IntervalUtils {
 
         // Iterate from start to end, generating dates
         StringSink dateVarSink = tlDateVarSink.get();
+        // A day boundary can split a session of the element's tick calendar, so the duration waits
+        // until the days of the range are merged: a negative one would shorten each piece and leave
+        // a gap. The days of such a range form a merge range of their own, from rangeLo.
+        final int rangeLo = out.size();
+        boolean hasDeferredDuration = false;
         long currentTimestamp = startTimestamp;
         long previousTimestamp = currentTimestamp - 1; // For infinite loop protection
 
@@ -3704,16 +3709,17 @@ public final class IntervalUtils {
 
             // Tick calendar filter applies AFTER timezone conversion (intersects with UTC trading hours)
             if (activeExchangeSchedule != null) {
-                applyExchangeFilterAndDuration(timestampDriver, activeExchangeSchedule, out, outSizeBeforeElement, seq,
-                        durationSemicolon >= 0 ? durationSemicolon + 1 : -1, lim, errorPos);
+                applyTickCalendarFilter(timestampDriver, activeExchangeSchedule, out, outSizeBeforeElement);
+                hasDeferredDuration = durationSemicolon >= 0;
             }
 
             // Incremental merge: when interval count exceeds threshold, merge to bound memory
             // This prevents unbounded growth from large ranges like [$today..$today+10000d]. The day
             // filter above already ran on this day's intervals, so the union joins filtered intervals.
-            int intervalCount = (out.size() - outSizeBeforeExpansion) / 2;
+            final int mergeLo = hasDeferredDuration ? rangeLo : outSizeBeforeExpansion;
+            int intervalCount = (out.size() - mergeLo) / 2;
             if (intervalCount >= configuration.getSqlIntervalIncrementalMergeThreshold()) {
-                unionBracketExpandedIntervals(out, outSizeBeforeExpansion);
+                unionBracketExpandedIntervals(out, mergeLo);
                 pendingDayFilter.merged(out);
                 // Check if we still exceed max limit after merging
                 intervalCount = (out.size() - outSizeBeforeExpansion) / 2;
@@ -3726,6 +3732,14 @@ public final class IntervalUtils {
 
             // Move to next day
             currentTimestamp = timestampDriver.addDays(currentTimestamp, 1);
+        }
+
+        if (hasDeferredDuration) {
+            if (out.size() > rangeLo + 2) {
+                unionBracketExpandedIntervals(out, rangeLo);
+                pendingDayFilter.merged(out);
+            }
+            applyDurationToIntervals(timestampDriver, out, rangeLo, seq, durationSemicolon + 1, lim, errorPos);
         }
     }
 

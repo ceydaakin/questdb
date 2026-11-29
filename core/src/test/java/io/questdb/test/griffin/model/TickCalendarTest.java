@@ -817,6 +817,36 @@ public class TickCalendarTest {
     }
 
     @Test
+    public void testDateVariableRangeWithPerElementExchangeFilterAndNegativeDuration() throws SqlException {
+        // In +08:00 the day boundary is 16:00 UTC, inside the XNYS session (14:30-21:00 UTC), so the
+        // range days split the 2025-01-24 session in two. A negative duration must shorten the merged
+        // session once, as the date-list spelling does, not each piece, which leaves a gap at 16:00.
+        final long nowTimestamp = Micros.toMicros(2025, 1, 24, 12, 0);
+        final String expected = "[{lo=2025-01-23T16:00:00.000000Z, hi=2025-01-23T20:29:59.999999Z}," +
+                "{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T20:29:59.999999Z}]";
+        assertTickIntervalWithNow(expected, "[$today..$today+2d@+08:00#XNYS];-30m", nowTimestamp);
+        assertTickIntervalWithNow(expected, "[$today..$today+2d]@+08:00#XNYS;-30m", nowTimestamp);
+
+        // a positive duration gives the same set per piece or per merged session
+        final String expectedPositive = "[{lo=2025-01-23T16:00:00.000000Z, hi=2025-01-23T21:29:59.999999Z}," +
+                "{lo=2025-01-24T14:30:00.000000Z, hi=2025-01-24T21:29:59.999999Z}]";
+        assertTickIntervalWithNow(expectedPositive, "[$today..$today+2d@+08:00#XNYS];30m", nowTimestamp);
+        assertTickIntervalWithNow(expectedPositive, "[$today..$today+2d]@+08:00#XNYS;30m", nowTimestamp);
+    }
+
+    @Test
+    public void testDateVariableRangeWithPerElementExchangeFilterAndNegativeDurationOverMergeThreshold() throws SqlException {
+        // The time list splits each XNYS session into one-minute pieces, 390 per day, past the incremental
+        // merge threshold (256). The duration shortens each merged session, not each minute.
+        // now = 2025-01-27 (Monday)
+        final long nowTimestamp = Micros.toMicros(2025, 1, 27, 12, 0);
+        final String expected = "[{lo=2025-01-27T14:30:00.000000Z, hi=2025-01-27T20:29:59.999999Z}," +
+                "{lo=2025-01-28T14:30:00.000000Z, hi=2025-01-28T20:29:59.999999Z}]";
+        assertTickIntervalWithNow(expected, "[$today..$today+1d#XNYS]T[14..20]:[00..59];-30m", nowTimestamp);
+        assertTickInterval(expected, "[2025-01-27,2025-01-28]T[14..20]:[00..59]#XNYS;-30m");
+    }
+
+    @Test
     public void testDateVariableWithExchangeFilter() throws SqlException {
         // $today with exchange filter, now = 2025-01-24 (Friday, trading day)
         // Should return XNYS trading hours for Jan 24
