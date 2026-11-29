@@ -165,6 +165,7 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
     private final IntStack positionStack = new IntStack();
     private final PostOrderTreeTraversalAlgo traverseAlgo = new PostOrderTreeTraversalAlgo();
     private final IntList undefinedVariables = new IntList();
+    private final IntList viewArgPositions = new IntList();
     private boolean cursorFunctionInstantiated;
     // Where the view metadata subquery check records requirements instead of rejecting them, or null, see
     // deferViewMetadataChecks()
@@ -839,7 +840,20 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
                     .$(" -> ").$safe(factory.getSignature())
                     .$("[factory=").$(factory)
                     .I$();
-            function = factory.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
+            // A function written in a view raises its errors, at compile time and while the rows stream,
+            // at the name of the view in the compiled SQL: its own positions point into the definition
+            // of the view, a text the user never sees.
+            if (executionRequirementPosition > -1) {
+                function = factory.newInstance(
+                        executionRequirementPosition,
+                        args,
+                        viewArgPositions(argPositions),
+                        configuration,
+                        sqlExecutionContext
+                );
+            } else {
+                function = factory.newInstance(position, args, argPositions, configuration, sqlExecutionContext);
+            }
         } catch (SqlException | ImplicitCastException e) {
             // Best-effort cleanup: keep closing args even if one close() throws, and fold any
             // close failure into the original error as suppressed instead of masking it.
@@ -2036,6 +2050,14 @@ public class FunctionParser implements PostOrderTreeTraversalAlgo.Visitor, Mutab
         } catch (NumericException e) {
             throw SqlException.invalidDate(str, position);
         }
+    }
+
+    private IntList viewArgPositions(@Transient IntList argPositions) {
+        if (argPositions == null) {
+            return null;
+        }
+        viewArgPositions.setAll(argPositions.size(), executionRequirementPosition);
+        return viewArgPositions;
     }
 
     static {
