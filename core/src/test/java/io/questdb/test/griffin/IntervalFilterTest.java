@@ -27,6 +27,7 @@ package io.questdb.test.griffin;
 import io.questdb.DefaultFactoryProvider;
 import io.questdb.FactoryProvider;
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.SqlJitMode;
 import io.questdb.cairo.TickCalendarServiceFactory;
@@ -2090,6 +2091,44 @@ public class IntervalFilterTest extends AbstractCairoTest {
             assertInBothOrders("ts IN '2024-01-[05,08]'", "ts IN :p", "k\n");
             // both static
             assertInBothOrders("ts IN '2024-01-[05,08]'", "ts IN '2024-01-05'", "k\n1\n");
+        });
+    }
+
+    @Test
+    public void testInTickDurationOutOfRange() throws Exception {
+        // A duration that moves an interval bound out of the timestamp range fails instead of
+        // wrapping around and selecting rows, as a literal and as a bind variable, on the
+        // designated timestamp and on another TIMESTAMP column.
+        assertMemoryLeak(() -> {
+            executeWithRewriteTimestamp("CREATE TABLE x (k INT, tm #TIMESTAMP, ts #TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY", timestampType.getTypeName());
+            execute("INSERT INTO x VALUES (1, '2024-01-08T12:00:00.000000Z', '2024-01-08T12:00:00.000000Z')");
+            // $today is 2024-01-08
+            setCurrentMicros(Micros.toMicros(2024, 1, 8, 1, 0));
+            final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+            final String[] ticks = isNano
+                    ? new String[]{"$today;-126481d-85636s-854775808n", "$today;-2147483647d", "$today;300y", "2024-01-08;300y"}
+                    : new String[]{"$today;-106771721d-14454s-775808u", "$today;-2147483647w", "$today;300000y", "2024-01-08;300000y"};
+            for (String tick : ticks) {
+                for (String column : new String[]{"ts", "tm"}) {
+                    final String literalSql = "SELECT k FROM x WHERE " + column + " IN '" + tick + "'";
+                    assertExceptionNoLeakCheck(literalSql, literalSql.indexOf('\''), "Duration out of range");
+                    final String bindSql = "SELECT k FROM x WHERE " + column + " IN $1";
+                    bindVariableService.clear();
+                    bindVariableService.setStr(0, tick);
+                    if (column.equals("ts")) {
+                        // RuntimeIntervalModel reads a designated-timestamp bind variable that fails
+                        // to parse as an empty set, as it does for any malformed tick string
+                        assertQuery(bindSql).noLeakCheck().returns("k\n");
+                    } else {
+                        // the function parses the bind value at runtime and reports every tick error
+                        // at position 0, so the position is not checked
+                        assertExceptionNoLeakCheck(bindSql, -1, "Duration out of range");
+                    }
+                }
+            }
+            bindVariableService.clear();
+            // the failed queries leave the table readable
+            assertQuery("SELECT k FROM x WHERE ts IN '$today'").noLeakCheck().returns("k\n1\n");
         });
     }
 

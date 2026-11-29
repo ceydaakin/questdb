@@ -24,6 +24,7 @@
 
 package io.questdb.griffin.model;
 
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TimestampDriver;
 import io.questdb.cairo.sql.SymbolTableSource;
@@ -102,6 +103,7 @@ public class CompiledTickExpression extends UntypedFunction {
     private final String expression;
     private final boolean hasDurationWithExchange;
     private final LongList ir;
+    private final int position;
     private final int timeOverrideCount;
     private final TimestampDriver timestampDriver;
     private final int toOff;
@@ -114,9 +116,11 @@ public class CompiledTickExpression extends UntypedFunction {
             CharSequence expression,
             TimeZoneRules tzRules,
             DateLocale dateLocale,
-            LongList exchangeSchedule
+            LongList exchangeSchedule,
+            int position
     ) {
         this.timestampDriver = timestampDriver;
+        this.position = position;
         this.ir = ir;
         this.expression = expression.toString();
         this.tzRules = tzRules;
@@ -432,7 +436,15 @@ public class CompiledTickExpression extends UntypedFunction {
             long encoded = ir.getQuick(durationOff + i);
             char unit = (char) ((encoded >>> 32) & 0xFFFF);
             int value = (int) encoded;
-            result = timestampDriver.add(result, unit, value);
+            if (!isKnownDurationUnit(unit)) {
+                // the driver adds an unknown unit as NULL, see getMaxIntervalCount()
+                result = timestampDriver.add(result, unit, value);
+                continue;
+            }
+            result = IntervalUtils.addDurationPartExact(timestampDriver, result, unit, value);
+            if (result == Numbers.LONG_NULL) {
+                throw CairoException.nonCritical().position(position).put("Duration out of range");
+            }
         }
         return result;
     }

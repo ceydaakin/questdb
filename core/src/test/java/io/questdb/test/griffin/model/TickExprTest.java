@@ -25,6 +25,7 @@
 package io.questdb.test.griffin.model;
 
 import io.questdb.cairo.CairoConfiguration;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.DefaultCairoConfiguration;
 import io.questdb.cairo.TimestampDriver;
@@ -6247,6 +6248,126 @@ public class TickExprTest {
 
         // Last Saturday is 2022-12-31
         Assert.assertTrue("Should end with Dec 31", result.contains("2022-12-31T"));
+    }
+
+    @Test
+    public void testDurationAtTimestampRangeEdge() throws SqlException {
+        // A negative duration moves the start of $today (2024-01-02) to MIN + 1, the smallest
+        // timestamp that is not NULL; the interval ends just before $today.
+        final TimestampDriver driver = timestampType.getDriver();
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final long today = driver.parseFloorLiteral("2024-01-02T00:00:00.000000Z");
+        final long expectedLo = isNano
+                ? today - 126_475L * 86_400_000_000_000L - 85_636L * 1_000_000_000L - 854_775_807L
+                : today - 106_771_715L * 86_400_000_000L - 14_454L * 1_000_000L - 775_807L;
+        Assert.assertEquals(Long.MIN_VALUE + 1, expectedLo);
+        final String expression = isNano ? "$today;-126475d-85636s-854775807n" : "$today;-106771715d-14454s-775807u";
+        final long now = driver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+
+        out.clear();
+        parseTickExprWithNow(driver, expression, 0, expression.length(), 7, out, now);
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(expectedLo, out.getQuick(0));
+        Assert.assertEquals(today - 1, out.getQuick(1));
+
+        out.clear();
+        try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expression, 0, expression.length(), 7)) {
+            compiled.evaluate(out, now);
+        }
+        Assert.assertEquals(2, out.size());
+        Assert.assertEquals(expectedLo, out.getQuick(0));
+        Assert.assertEquals(today - 1, out.getQuick(1));
+    }
+
+    @Test
+    public void testDurationOutOfRange() throws SqlException {
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final String[] expressions = isNano
+                ? new String[]{
+                // lands exactly on MIN, the NULL timestamp
+                "$today;-126475d-85636s-854775808n",
+                // one unit past MIN
+                "$today;-126475d-85636s-854775809n",
+                "$today;-2147483647d",
+                "$today;2147483647w",
+                // 2324 and 1624 are outside 1677..2262
+                "$today;300y",
+                "$today;-400y",
+                "$today;3600M",
+                "$today;-4800M",
+                "$today;2147483647y",
+                "$today;2147483647M",
+                "$today;-2147483648M",
+                // overflow in the second part only
+                "$today;200y200y",
+                "2024-01-02;-126475d-85636s-854775808n",
+                "2024-01-02;300y"
+        }
+                : new String[]{
+                "$today;-106771715d-14454s-775808u",
+                "$today;-106771715d-14454s-775809u",
+                "$today;-2147483647w",
+                "$today;300000y",
+                "$today;-300000y",
+                "$today;3600000M",
+                "$today;-3600000M",
+                "$today;2147483647y",
+                "$today;2147483647M",
+                "$today;-2147483648M",
+                "$today;200000y200000y",
+                "2024-01-02;-106771715d-14454s-775808u",
+                "2024-01-02;300000y"
+        };
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        for (String expression : expressions) {
+            try {
+                out.clear();
+                parseTickExprWithNow(driver, expression, 0, expression.length(), 7, out, now);
+                Assert.fail("parser accepted " + expression + ": " + intervalToString(driver, out));
+            } catch (SqlException e) {
+                Assert.assertEquals(expression, 7, e.getPosition());
+                TestUtils.assertEquals(expression, "Duration out of range", e.getFlyweightMessage());
+            }
+            if (expression.startsWith("$")) {
+                try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expression, 0, expression.length(), 7)) {
+                    out.clear();
+                    compiled.evaluate(out, now);
+                    Assert.fail("compiled form accepted " + expression + ": " + intervalToString(driver, out));
+                } catch (CairoException e) {
+                    Assert.assertEquals(expression, 7, e.getPosition());
+                    TestUtils.assertEquals(expression, "Duration out of range", e.getFlyweightMessage());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testDurationWithinRangeFarFromNow() throws SqlException {
+        // Calendar units that stay inside the timestamp range: both forms agree with plain
+        // java.time arithmetic on the start of $today
+        final boolean isNano = ColumnType.isTimestampNano(timestampType.getTimestampType());
+        final TimestampDriver driver = timestampType.getDriver();
+        final long now = driver.parseFloorLiteral("2024-01-02T10:00:00.000000Z");
+        final String[] durations = isNano ? new String[]{"200y", "-200y", "2400M", "-2400M"} : new String[]{"250000y", "-250000y", "3000000M", "-3000000M"};
+        for (String duration : durations) {
+            final String expression = "$today;" + duration;
+            final int amount = Integer.parseInt(duration.substring(0, duration.length() - 1));
+            final boolean isYears = duration.endsWith("y");
+            final int years = isYears ? amount : amount / 12;
+            final long expectedYear = 2024L + years;
+            out.clear();
+            parseTickExprWithNow(driver, expression, 0, expression.length(), 0, out, now);
+            Assert.assertEquals(expression, 2, out.size());
+            final long bound = amount > 0 ? out.getQuick(1) : out.getQuick(0);
+            Assert.assertEquals(expression, expectedYear, driver.getYear(bound));
+            final LongList parsed = new LongList(out);
+            out.clear();
+            try (CompiledTickExpression compiled = IntervalUtils.compileTickExpr(driver, configuration, expression, 0, expression.length(), 0)) {
+                compiled.evaluate(out, now);
+            }
+            TestUtils.assertEquals(parsed, out);
+        }
     }
 
     @Test

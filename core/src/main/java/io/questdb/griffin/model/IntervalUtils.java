@@ -330,7 +330,8 @@ public final class IntervalUtils {
                 seq.subSequence(lo, lim),
                 tzRules,
                 configuration.getDefaultDateLocale(),
-                exchangeSchedule
+                exchangeSchedule,
+                position
         );
     }
 
@@ -1419,9 +1420,14 @@ public final class IntervalUtils {
             } catch (NumericException e) {
                 throw SqlException.$(position, "Duration not a number: ").put(seq, numStart, i);
             }
-            timestamp = timestampDriver.add(timestamp, c, period);
-            if (timestamp == Numbers.LONG_NULL) {
+            // add() returns NULL for a unit the driver does not know; checking the unit on its own
+            // keeps a valid unit whose sum lands on NULL from reporting itself as unknown
+            if (timestampDriver.add(0, c, 1) == Numbers.LONG_NULL) {
                 throw SqlException.$(position, "Invalid duration unit: ").put(c);
+            }
+            timestamp = addDurationPartExact(timestampDriver, timestamp, c, period);
+            if (timestamp == Numbers.LONG_NULL) {
+                throw SqlException.$(position, "Duration out of range");
             }
             numStart = i + 1;
         }
@@ -1429,6 +1435,50 @@ public final class IntervalUtils {
             throw SqlException.$(position, "Missing unit at end of duration");
         }
         return timestamp;
+    }
+
+    /**
+     * Adds {@code period} units of a duration unit the timestamp driver knows to a timestamp, as
+     * {@link TimestampDriver#add} does, without wrapping around.
+     *
+     * @return the sum, or NULL when the sum leaves the timestamp range or lands on NULL
+     */
+    static long addDurationPartExact(TimestampDriver timestampDriver, long timestamp, char unit, int period) {
+        if (period == 0) {
+            return timestamp;
+        }
+        if (unit == 'M' || unit == 'y') {
+            // Calendar units: the driver computes the target year in int arithmetic, so bound it by the
+            // years the range covers first, then catch a sum past the first or last instant of an edge
+            // year, which wraps to the other end of the range and so lands in another year
+            final int year = timestampDriver.getYear(timestamp);
+            final long targetYear = unit == 'y'
+                    ? year + (long) period
+                    : year + Math.floorDiv(timestampDriver.getMonthOfYear(timestamp) - 1 + (long) period, 12);
+            if (targetYear < timestampDriver.getYear(Long.MIN_VALUE + 1) || targetYear > timestampDriver.getYear(Long.MAX_VALUE)) {
+                return Numbers.LONG_NULL;
+            }
+            final long result = timestampDriver.add(timestamp, unit, period);
+            return result != Numbers.LONG_NULL && timestampDriver.getYear(result) == targetYear ? result : Numbers.LONG_NULL;
+        }
+        // Fixed-size units: add() is timestamp + period * (size of one unit), except for nanoseconds
+        // on a microsecond timestamp, which add() truncates to whole microseconds. The product alone
+        // may exceed the long range while the sum does not (a look-back to the first timestamp), so
+        // compute product and sum in 128 bits: deltaHi:deltaLo, then sumHi:sumLo.
+        final long unitSize = timestampDriver.add(0, unit, 1);
+        final long deltaLo;
+        final long deltaHi;
+        if (unitSize == 0) {
+            deltaLo = timestampDriver.add(0, unit, period);
+            deltaHi = deltaLo >> 63;
+        } else {
+            deltaLo = unitSize * period;
+            deltaHi = Math.multiplyHigh(unitSize, period);
+        }
+        final long sumLo = deltaLo + timestamp;
+        final long sumHi = deltaHi + (timestamp >> 63) + (Long.compareUnsigned(sumLo, deltaLo) < 0 ? 1 : 0);
+        // the sum fits in a long when the high word is the sign extension of the low one
+        return sumHi == (sumLo >> 63) ? sumLo : Numbers.LONG_NULL;
     }
 
     private static void addLinearInterval(long period, int count, LongList out) {
