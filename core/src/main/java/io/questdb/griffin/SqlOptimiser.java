@@ -652,6 +652,10 @@ public class SqlOptimiser implements Mutable {
                         || !executionContext.isTableFunctionVisibleAtCompile(tableToken, view)) {
                     throw SqlException.tableDoesNotExist(model.getTableNameExpr().position, model.getTableNameExpr().token);
                 }
+                // a view has no partitions and no reader
+                if (tableToken.isView()) {
+                    throw SqlException.$(model.getTableNameExpr().position, "table name expected, got view name");
+                }
 
                 int timestampType;
                 try (TableMetadata metadata = executionContext.getCairoEngine().getTableMetadata(tableToken)) {

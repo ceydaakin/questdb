@@ -73,6 +73,10 @@ public class TablePartitionsFunctionFactory implements FunctionFactory {
             if (!context.isTableFunctionVisibleAtCompile(tt, view)) {
                 throw CairoException.tableDoesNotExist(tableName);
             }
+            // a view has no partitions and no reader
+            if (tt.isView()) {
+                throw SqlException.$(argPos.getQuick(0), "table name expected, got view name");
+            }
             try (TableMetadata metadata = context.getCairoEngine().getTableMetadata(tt)) {
                 timestampType = metadata.getTimestampType();
             }
