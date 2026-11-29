@@ -252,6 +252,17 @@ public class InTimestampTimestampFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isConstant() {
+            // the intervals depend on the query's "now", which only init() reads
+            return false;
+        }
+
+        @Override
+        public boolean isRuntimeConstant() {
+            return left.isConstant() || left.isRuntimeConstant();
+        }
+
+        @Override
         public boolean isThreadSafe() {
             return false;
         }

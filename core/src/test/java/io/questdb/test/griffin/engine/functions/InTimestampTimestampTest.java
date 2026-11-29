@@ -24,6 +24,7 @@
 
 package io.questdb.test.griffin.engine.functions;
 
+import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.sql.RecordCursor;
 import io.questdb.cairo.sql.RecordCursorFactory;
 import io.questdb.std.ObjList;
@@ -118,6 +119,50 @@ public class InTimestampTimestampTest extends AbstractCairoTest {
         assertQuery("test where ts in ($1,$2,$3)")
                 .ddl("create table test as (select rnd_int() a, timestamp_sequence(0, 1000) ts from long_sequence(100))")
                 .assertBinds(cases);
+    }
+
+    @Test
+    public void testConstantInTickExprWithDateVariableFilter() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE base (ts TIMESTAMP, v INT) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO base VALUES ('2024-01-02T08:00:00.000000Z', 1), ('2024-01-02T10:00:00.000000Z', 1)");
+            final String in = "SELECT ts, v FROM base WHERE '2024-01-02T10:00:00.000000Z'::timestamp IN '$today + 570m..$now'";
+            final String notIn = "SELECT ts, v FROM base WHERE '2024-01-02T10:00:00.000000Z'::timestamp NOT IN '$today + 570m..$now'";
+            final String allRows = """
+                    ts	v
+                    2024-01-02T08:00:00.000000Z	1
+                    2024-01-02T10:00:00.000000Z	1
+                    """;
+
+            setCurrentMicros(MicrosTimestampDriver.floor("2024-01-02T12:00:00.000000Z"));
+            assertQuery(in).timestamp("ts").expectSize().returns(allRows);
+            assertQuery(notIn).timestamp("ts").expectSize().returns("ts\tv\n");
+
+            setCurrentMicros(MicrosTimestampDriver.floor("2024-01-03T12:00:00.000000Z"));
+            assertQuery(in).timestamp("ts").expectSize().returns("ts\tv\n");
+            assertQuery(notIn).timestamp("ts").expectSize().returns(allRows);
+        });
+    }
+
+    @Test
+    public void testConstantInTickExprWithDateVariableReevaluatesOnCachedExecution() throws Exception {
+        assertMemoryLeak(() -> {
+            try (RecordCursorFactory factory = select(
+                    "SELECT '2024-01-02T10:00:00.000000Z'::timestamp IN '$today' AS hit FROM long_sequence(1)"
+            )) {
+                setCurrentMicros(MicrosTimestampDriver.floor("2024-01-02T12:00:00.000000Z"));
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertTrue(cursor.getRecord().getBool(0));
+                }
+
+                setCurrentMicros(MicrosTimestampDriver.floor("2024-01-03T12:00:00.000000Z"));
+                try (RecordCursor cursor = factory.getCursor(sqlExecutionContext)) {
+                    Assert.assertTrue(cursor.hasNext());
+                    Assert.assertFalse(cursor.getRecord().getBool(0));
+                }
+            }
+        });
     }
 
     @Test
