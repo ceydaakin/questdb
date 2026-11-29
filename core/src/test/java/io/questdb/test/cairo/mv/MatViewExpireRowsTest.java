@@ -26,11 +26,13 @@ package io.questdb.test.cairo.mv;
 
 import io.questdb.PropertyKey;
 import io.questdb.cairo.CairoEngine;
+import io.questdb.cairo.CairoException;
 import io.questdb.cairo.CairoTable;
 import io.questdb.cairo.MetadataCacheReader;
 import io.questdb.cairo.MicrosTimestampDriver;
 import io.questdb.cairo.PartitionBy;
 import io.questdb.cairo.RowExpiryCleanupJob;
+import io.questdb.cairo.SecurityContext;
 import io.questdb.cairo.TableReader;
 import io.questdb.cairo.TableToken;
 import io.questdb.cairo.TableWriter;
@@ -62,6 +64,7 @@ import io.questdb.std.str.Path;
 import io.questdb.test.AbstractCairoTest;
 import io.questdb.test.tools.LogCapture;
 import io.questdb.test.tools.TestUtils;
+import org.jetbrains.annotations.NotNull;
 import org.junit.Assert;
 import org.junit.Assume;
 import org.junit.Before;
@@ -71,6 +74,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -3308,6 +3312,52 @@ public class MatViewExpireRowsTest extends AbstractCairoTest {
             }
             assertEquals("the loop must stop after the budget, not spin", maxAttempts + 1, attempts.get());
             assertNull(engine.getTableTokenIfExists("v1"));
+        });
+    }
+
+    @Test
+    public void testViewCreateLeavesNoViewWhenReprobeAfterPolicyChangeFails() throws Exception {
+        // A policy change that lands after the view's first probe but before CREATE VIEW stores the view sends
+        // the CREATE to re-probe the stored definition. When that re-probe fails, the CREATE reports the error,
+        // so it must not leave the view behind.
+        assertMemoryLeak(() -> {
+            createPolicedViewBase();
+            final AtomicBoolean isViewStored = new AtomicBoolean();
+            final SecurityContext securityContext = new AllowAllSecurityContext(false, "admin") {
+                @Override
+                public void authorizeSelect(TableToken tableToken, @NotNull ObjList<CharSequence> columnNames) {
+                    failReprobe();
+                }
+
+                @Override
+                public void authorizeSelectOnAnyColumn(TableToken tableToken) {
+                    failReprobe();
+                }
+
+                @Override
+                public void authorizeViewCreate() {
+                    // runs as CREATE VIEW stores the view, after the first probe has passed
+                    isViewStored.set(true);
+                    engine.getMetadataCache().publishExpiryPolicyUpdate();
+                }
+
+                private void failReprobe() {
+                    if (isViewStored.get()) {
+                        throw CairoException.authorization().put("re-probe denied");
+                    }
+                }
+            };
+            try (SqlExecutionContextImpl context = new SqlExecutionContextImpl(engine, 1).with(securityContext)) {
+                execute("CREATE VIEW v1 AS SELECT k, v FROM mv", context);
+                Assert.fail("expected the re-probe to fail");
+            } catch (CairoException e) {
+                TestUtils.assertContains(e.getFlyweightMessage(), "re-probe denied");
+            }
+            assertTrue("the re-probe must have run", isViewStored.get());
+            assertNull(engine.getTableTokenIfExists("v1"));
+            // the name is free again
+            execute("CREATE VIEW v1 AS SELECT k, v FROM mv");
+            assertQuery("SELECT k, v FROM v1 ORDER BY k").noLeakCheck().returns("k\tv\nB\t9.0\n");
         });
     }
 

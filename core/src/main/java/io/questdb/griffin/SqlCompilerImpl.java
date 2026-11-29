@@ -6489,12 +6489,23 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                         );
                         viewToken = viewDefinition.getViewToken();
                         if (expiryPolicyVersion != engine.getMetadataCache().getExpiryPolicyVersion()) {
-                            refreshViewDefinitionAfterExpiryPolicyChange(
-                                    createTableOp.getSelectText(),
-                                    createTableOp.getSelectTextPosition(),
-                                    executionContext,
-                                    viewToken
-                            );
+                            try {
+                                refreshViewDefinitionAfterExpiryPolicyChange(
+                                        createTableOp.getSelectText(),
+                                        createTableOp.getSelectTextPosition(),
+                                        executionContext,
+                                        viewToken
+                                );
+                            } catch (Throwable th) {
+                                // The CREATE reports this error, so it must not leave the view it stored behind,
+                                // the same way engine.createView() drops the view when registering it fails.
+                                try {
+                                    engine.dropTableOrViewOrMatView(path, viewToken);
+                                } catch (Throwable dropFailure) {
+                                    th.addSuppressed(dropFailure);
+                                }
+                                throw th;
+                            }
                         }
                     } finally {
                         Misc.free(newCursor);
