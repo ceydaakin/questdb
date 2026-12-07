@@ -74,6 +74,76 @@ public class DistinctTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testDistinctImplementsLimitWithBindVariables() throws Exception {
+        // The aggregate and the window function keep these queries on DistinctRecordCursorFactory,
+        // whose early exit reads its own copy of the LIMIT functions. Bind variables there must be
+        // initialised per execution, including re-runs of the cached statement with new values.
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (s SYMBOL, v LONG)");
+            execute("INSERT INTO t1 VALUES ('a', 1), ('b', 2), ('c', 3), ('a', 4), ('b', 5)");
+
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 2);
+            // GROUP BY emits keys in hash order: the literal LIMIT, which never reaches the
+            // bind variable path, is the reference
+            assertSqlCursors(
+                    "SELECT DISTINCT s, count() c FROM t1 LIMIT 2",
+                    "SELECT DISTINCT s, count() c FROM t1 LIMIT $1"
+            );
+            assertQuery("SELECT DISTINCT s, lag(v) OVER () lv FROM t1 LIMIT $1")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("""
+                            s\tlv
+                            a\tnull
+                            b\t1
+                            """);
+
+            bindVariableService.setLong(0, 3);
+            assertQuery("SELECT DISTINCT s, lag(v) OVER () lv FROM t1 LIMIT $1")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("""
+                            s\tlv
+                            a\tnull
+                            b\t1
+                            c\t2
+                            """);
+
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 1);
+            bindVariableService.setLong(1, 3);
+            assertQuery("SELECT DISTINCT s, lag(v) OVER () lv FROM t1 LIMIT $1, $2")
+                    .noRandomAccess()
+                    .expectSize()
+                    .noLeakCheck()
+                    .returns("""
+                            s\tlv
+                            b\t1
+                            c\t2
+                            """);
+
+            bindVariableService.clear();
+            bindVariableService.setLong(0, 2);
+            assertQuery("SELECT DISTINCT s, count() c FROM t1 LIMIT $1")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Limit value: $0::long[2] skip-rows: 0 take-rows: 2
+                                Distinct
+                                  keys: s,c
+                                    GroupBy vectorized: true workers: 1
+                                      keys: [s]
+                                      values: [count(*)]
+                                        PageFrame
+                                            Row forward scan
+                                            Frame forward scan on: t1
+                            """);
+        });
+    }
+
+    @Test
     public void testDistinctImplementsLimitLoPositive() throws Exception {
         execute(
                 "create table x as (" +

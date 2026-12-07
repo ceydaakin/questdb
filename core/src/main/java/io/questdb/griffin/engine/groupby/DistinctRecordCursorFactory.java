@@ -124,9 +124,13 @@ public class DistinctRecordCursorFactory extends AbstractRecordCursorFactory {
     public void toPlan(PlanSink sink) {
         sink.type("Distinct");
         sink.attr("keys").val(getMetadata());
-        long earlyExit = computeEarlyExit(limitLoFunction, limitHiFunction);
-        if (earlyExit != Long.MAX_VALUE) {
-            sink.attr("earlyExit").val(earlyExit);
+        // toPlan() has no execution context to init() the LIMIT functions with, so it
+        // reads them only when they are constant; the outer Limit plan shows the rest.
+        if (isConstantOrNull(limitLoFunction) && isConstantOrNull(limitHiFunction)) {
+            long earlyExit = computeEarlyExit(limitLoFunction, limitHiFunction);
+            if (earlyExit != Long.MAX_VALUE) {
+                sink.attr("earlyExit").val(earlyExit);
+            }
         }
         sink.child(base);
     }
@@ -139,6 +143,10 @@ public class DistinctRecordCursorFactory extends AbstractRecordCursorFactory {
     @Override
     public boolean usesIndex() {
         return base.usesIndex();
+    }
+
+    private static boolean isConstantOrNull(Function function) {
+        return function == null || function.isConstant();
     }
 
     private static long computeEarlyExit(Function limitLoFunction, Function limitHiFunction) {
@@ -185,6 +193,7 @@ public class DistinctRecordCursorFactory extends AbstractRecordCursorFactory {
         private final Function limitLoFunction;
         private RecordCursor baseCursor;
         private SqlExecutionCircuitBreaker circuitBreaker;
+        private long earlyExit;
         private boolean isMapBuilt;
         private boolean isOpen;
         private RecordCursor mapCursor;
@@ -215,6 +224,12 @@ public class DistinctRecordCursorFactory extends AbstractRecordCursorFactory {
         public void close() {
             if (isOpen) {
                 isOpen = false;
+                if (limitLoFunction != null) {
+                    limitLoFunction.cursorClosed();
+                }
+                if (limitHiFunction != null) {
+                    limitHiFunction.cursorClosed();
+                }
                 baseCursor = Misc.free(baseCursor);
                 Misc.free(dataMap);
             }
@@ -241,13 +256,26 @@ public class DistinctRecordCursorFactory extends AbstractRecordCursorFactory {
             return baseCursor.newSymbolTable(columnIndex);
         }
 
-        public void of(RecordCursor baseCursor, RecordSink recordSink, SqlExecutionContext executionContext) {
+        public void of(
+                RecordCursor baseCursor,
+                RecordSink recordSink,
+                SqlExecutionContext executionContext
+        ) throws SqlException {
             this.baseCursor = baseCursor;
             if (!isOpen) {
                 isOpen = true;
                 dataMap.setMemoryTracker(executionContext.getMemoryTracker());
                 dataMap.reopen();
             }
+            // The outer LimitRecordCursorFactory owns a separate copy of the LIMIT functions;
+            // this copy needs its own init() so that bind variables resolve their values.
+            if (limitLoFunction != null) {
+                limitLoFunction.init(baseCursor, executionContext);
+            }
+            if (limitHiFunction != null) {
+                limitHiFunction.init(baseCursor, executionContext);
+            }
+            this.earlyExit = computeEarlyExit(limitLoFunction, limitHiFunction);
             this.isMapBuilt = false;
             this.recordA = dataMap.getRecord();
             this.recordA.setSymbolTableResolver(baseCursor, columnIndex);
@@ -280,7 +308,7 @@ public class DistinctRecordCursorFactory extends AbstractRecordCursorFactory {
         }
 
         private void buildMapSlow() {
-            long earlyExit = computeEarlyExit(limitLoFunction, limitHiFunction);
+            long earlyExit = this.earlyExit;
             Record record = baseCursor.getRecord();
             while (baseCursor.hasNext()) {
                 circuitBreaker.statefulThrowExceptionIfTrippedOrYield();
