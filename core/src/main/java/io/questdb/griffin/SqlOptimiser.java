@@ -6755,6 +6755,16 @@ public class SqlOptimiser implements Mutable {
         return null;
     }
 
+    // The type of the column at a position of a set operation branch, or -1 when the optimiser
+    // has not resolved it.
+    private int getSetOperationBranchColumnType(IQueryModel branch, int columnIndex) {
+        final ObjList<QueryColumn> columns = branch.getBottomUpColumns();
+        if (columnIndex < 0 || columnIndex >= columns.size()) {
+            return -1;
+        }
+        return getQueryColumnType(branch, columns.getQuick(columnIndex));
+    }
+
     private int getQueryColumnType(IQueryModel model, QueryColumn column) {
         while (column != null && column.getColumnType() < 0) {
             final ExpressionNode ast = column.getAst();
@@ -16847,11 +16857,27 @@ public class SqlOptimiser implements Mutable {
             }
         }
 
+        // A branch reads a number in the filter in the unit of its own timestamp, while the
+        // UNION outputs the timestamp of the highest precision. Skip branches whose timestamp
+        // has a lower precision; the filter stays above the UNION for them.
+        final int timestampIndex = nested.getColumnAliasIndex(timestamp);
+        int outputTimestampType = -1;
+        for (IQueryModel b = nested; b != null; b = b.getUnionModel()) {
+            final int branchTimestampType = getSetOperationBranchColumnType(b, timestampIndex);
+            if (ColumnType.isTimestamp(branchTimestampType)) {
+                outputTimestampType = outputTimestampType == -1
+                        ? branchTimestampType
+                        : ColumnType.getHigherPrecisionTimestampType(outputTimestampType, branchTimestampType);
+            }
+        }
+
         boolean allPushed = true;
         IQueryModel branch = nested;
         while (branch != null) {
+            final int branchTimestampType = getSetOperationBranchColumnType(branch, timestampIndex);
             // Skip branches where pushing could change semantics
             if (branch.getLatestBy().size() > 0
+                    || (ColumnType.isTimestamp(branchTimestampType) && branchTimestampType != outputTimestampType)
                     || branch.getLimitLo() != null
                     || branch.getLimitHi() != null
                     || (branch.getSampleBy() != null && !canPushToSampleBy(branch, literalCollectorANames))

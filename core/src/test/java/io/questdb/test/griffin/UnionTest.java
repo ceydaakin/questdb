@@ -2696,6 +2696,97 @@ public class UnionTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testUnionAllMixedTimestampPrecisionFilter() throws Exception {
+        // the UNION outputs TIMESTAMP_NS, so the number 1_000_000 means 1 ms in both branches
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t2 (ts TIMESTAMP_NS) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t1 VALUES (1_000), (5_000)");
+            execute("INSERT INTO t2 VALUES (1_000_000), (7_000_000)");
+
+            final String microsFirst = "SELECT * FROM (SELECT ts FROM t1 UNION ALL SELECT ts FROM t2) x WHERE ";
+            final String nanosFirst = "SELECT * FROM (SELECT ts FROM t2 UNION ALL SELECT ts FROM t1) x WHERE ";
+            for (String union : new String[]{microsFirst, nanosFirst}) {
+                assertQuery(union + "x.ts = 1_000_000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                ts
+                                1970-01-01T00:00:00.001000000Z
+                                1970-01-01T00:00:00.001000000Z
+                                """);
+                assertQuery(union + "x.ts > 1_000_000 AND x.ts < 6_000_000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                ts
+                                1970-01-01T00:00:00.005000000Z
+                                """);
+                assertQuery(union + "x.ts BETWEEN 6_000_000 AND 8_000_000")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                ts
+                                1970-01-01T00:00:00.007000000Z
+                                """);
+                assertQuery(union + "x.ts IN '1970-01-01T00:00:00.001'")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .returns("""
+                                ts
+                                1970-01-01T00:00:00.001000000Z
+                                1970-01-01T00:00:00.001000000Z
+                                """);
+            }
+
+            // the TIMESTAMP_NS branch still gets the filter, the TIMESTAMP one gets it above the UNION
+            assertQuery(microsFirst + "x.ts = 1_000_000")
+                    .noLeakCheck()
+                    .assertsPlan("""
+                            Filter filter: 1000000=ts
+                                Union All
+                                    PageFrame
+                                        Row forward scan
+                                        Frame forward scan on: t1
+                                    PageFrame
+                                        Row forward scan
+                                        Interval forward scan on: t2
+                                          intervals: [("1970-01-01T00:00:00.001000000Z","1970-01-01T00:00:00.001000000Z")]
+                            """);
+        });
+    }
+
+    @Test
+    public void testUnionAllSameTimestampPrecisionFilterPushedIntoAllBranches() throws Exception {
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t1 (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("CREATE TABLE t2 (ts TIMESTAMP) TIMESTAMP(ts) PARTITION BY DAY");
+            execute("INSERT INTO t1 VALUES (1_000), (5_000)");
+            execute("INSERT INTO t2 VALUES (1_000), (7_000)");
+
+            assertQuery("SELECT * FROM (SELECT ts FROM t1 UNION ALL SELECT ts FROM t2) x WHERE x.ts = 1_000")
+                    .noLeakCheck()
+                    .noRandomAccess()
+                    .withPlan("""
+                            Union All
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: t1
+                                      intervals: [("1970-01-01T00:00:00.001000Z","1970-01-01T00:00:00.001000Z")]
+                                PageFrame
+                                    Row forward scan
+                                    Interval forward scan on: t2
+                                      intervals: [("1970-01-01T00:00:00.001000Z","1970-01-01T00:00:00.001000Z")]
+                            """)
+                    .returns("""
+                            ts
+                            1970-01-01T00:00:00.001000Z
+                            1970-01-01T00:00:00.001000Z
+                            """);
+        });
+    }
+
+    @Test
     public void testWithClauseWithSetOperationAndOrderByAndLimit() throws Exception {
         assertQuery("with q as  (select 1 x union all select 2 union all select 3 from long_sequence(1) order by x desc limit 2) " +
                 "select * from q " +
