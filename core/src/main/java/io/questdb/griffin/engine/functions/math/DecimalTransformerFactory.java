@@ -987,6 +987,18 @@ public final class DecimalTransformerFactory {
         }
 
         @Override
+        public boolean isRuntimeConstant() {
+            // same rule as BinaryFunction: the transformer's parameters act as the second argument
+            final boolean isValueConst = value.isConstant();
+            final boolean isTransformerConst = transformer.isConstant();
+            final boolean isValueRuntimeConst = value.isRuntimeConstant();
+            final boolean isTransformerRuntimeConst = transformer.isRuntimeConstant();
+            return (isValueConst && isTransformerRuntimeConst)
+                    || (isTransformerConst && isValueRuntimeConst)
+                    || (isValueRuntimeConst && isTransformerRuntimeConst);
+        }
+
+        @Override
         public boolean isThreadSafe() {
             return false;
         }

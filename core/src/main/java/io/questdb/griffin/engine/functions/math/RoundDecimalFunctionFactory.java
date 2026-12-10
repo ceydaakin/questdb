@@ -237,6 +237,11 @@ public class RoundDecimalFunctionFactory implements FunctionFactory {
         }
 
         @Override
+        public boolean isRuntimeConstant() {
+            return scale.isRuntimeConstant();
+        }
+
+        @Override
         public void toTop() {
             scale.toTop();
         }

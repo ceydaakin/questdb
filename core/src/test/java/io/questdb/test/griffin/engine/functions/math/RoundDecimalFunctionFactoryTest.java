@@ -126,6 +126,59 @@ public class RoundDecimalFunctionFactoryTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testRoundBindVariableValueColumnScale() throws Exception {
+        // a bind-variable value with a column scale varies per row, so it must not be
+        // evaluated once as a runtime constant (that read the column with a null record)
+        assertMemoryLeak(() -> {
+            execute("CREATE TABLE t (i INT)");
+            execute("INSERT INTO t VALUES (0), (1), (2)");
+            bindVariableService.clear();
+            bindVariableService.setStr(0, "1.156");
+            assertQuery("SELECT i FROM t WHERE round($1::DECIMAL(10,3), i) > 1.1m")
+                    .noLeakCheck()
+                    .returns("""
+                            i
+                            1
+                            2
+                            """);
+            assertQuery("SELECT i, 1 + round($1::DECIMAL(10,3), i)::double r FROM t")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            i\tr
+                            0\t2.0
+                            1\t2.2
+                            2\t2.16
+                            """);
+        });
+    }
+
+    @Test
+    public void testRoundConstantValueBindVariableScaleIsRuntimeConstant() throws Exception {
+        // a constant value with a bind-variable scale is a runtime constant, so it is accepted
+        // where only constants or runtime constants are allowed
+        assertMemoryLeak(() -> {
+            bindVariableService.clear();
+            bindVariableService.setInt(0, 0);
+            assertQuery("SELECT x FROM long_sequence(5) LIMIT round(1.6m, $1)::long")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            x
+                            1
+                            2
+                            """);
+            assertQuery("SELECT split_part('a,b,c', ',', round(1.6m, $1)::int) p")
+                    .noLeakCheck()
+                    .expectSize()
+                    .returns("""
+                            p
+                            b
+                            """);
+        });
+    }
+
+    @Test
     public void testRoundComplexDecimalValues() {
         // Test complex decimal values with various scale combinations
 

@@ -82,6 +82,14 @@ public interface DecimalTransformer extends QuietCloseable {
     }
 
     /**
+     * Returns true when every parameter of this transformer is a runtime constant, such as a
+     * bind variable.
+     */
+    default boolean isRuntimeConstant() {
+        return false;
+    }
+
+    /**
      * Passes {@link io.questdb.cairo.sql.Function#toTop()} on to the functions this transformer
      * reads its parameters from. The function that applies the transformer calls it from its own
      * toTop().
