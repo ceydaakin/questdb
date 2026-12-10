@@ -7266,103 +7266,52 @@ public class WalWriterTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testWalEventReaderMaxTxnTooLarge() throws Exception {
-        // This test simulates the scenario where data was written via mmap,
-        // but not fully flushed to disk.
-        // The specific case is that the `_event` file has a `maxTxn` outside the index
-        // recorded in `_event.i`.
-        // On Windows we tolerate the `_event.i` file being shorter than expected (see `try/catch` in impl),
-        // On other platforms we require the file to be at least as long, but can tolerate
-        // null index data.
-
+    public void testWalEventReaderEventFileShorterThanIndex() throws Exception {
+        // `_event.i` points past the end of `_event` (e.g. `_event` was truncated or not persisted).
+        // Reading the record must fail with a CairoException, not with a SIGBUS surfaced as InternalError.
         assertMemoryLeak(() -> {
-            final String tableName = testName.getMethodName();
-            final TableModel model = new TableModel(configuration, tableName, PartitionBy.HOUR)
-                    .col("a", ColumnType.INT)
-                    .col("b", ColumnType.SYMBOL)
-                    .timestamp("ts")
-                    .wal();
-            final TableToken tableToken = createTable(model);
-
-            final WalWriter walWriter = engine.getWalWriter(tableToken);
-            final TableWriter.Row row = walWriter.newRow(0);
-            row.putInt(0, 1);
-            row.append();
-
-            walWriter.commit();
-            walWriter.close();
-            engine.releaseInactive();
-
-            final int newMaxTxn = 200_000;
+            final TableToken tableToken = createWalTableWithOneCommittedRow(testName.getMethodName());
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
             try (
-                    final Path walePath = new Path()
-                            .of(configuration.getDbRoot())
-                            .concat(tableToken)
-                            .concat(WAL_NAME_BASE + 1)
-                            .concat("0")
-                            .concat(EVENT_FILE_NAME);
-                    final MemoryMARW eventMem = Vm.getCMARWInstance()
+                    Path path = new Path().of(configuration.getDbRoot()).concat(tableToken).concat(WAL_NAME_BASE + 1).concat("0");
+                    MemoryCMARW eventIndexMem = Vm.getCMARWInstance();
+                    WalEventReader walEventReader = new WalEventReader(configuration)
             ) {
-                Assert.assertTrue(Files.exists(walePath.$()));
-                eventMem.of(
-                        engine.getConfiguration().getFilesFacade(),
-                        walePath.$(),
-                        configuration.getWalEventAppendPageSize(),
-                        WALE_HEADER_SIZE,
-                        MemoryTag.MMAP_TABLE_WAL_WRITER,
-                        CairoConfiguration.O_NONE,
-                        Files.POSIX_MADV_RANDOM
-                );
+                final int pathLen = path.size();
+                final long eventFileSize = ff.length(path.concat(EVENT_FILE_NAME).$());
+                path.trimTo(pathLen);
+                // Offset and size several pages past the end of `_event`.
+                final long offset = eventFileSize + 64 * Files.PAGE_SIZE;
+                eventIndexMem.smallFile(ff, path.concat(EVENT_INDEX_FILE_NAME).$(), MemoryTag.MMAP_TABLE_WAL_WRITER);
+                eventIndexMem.putLong(0, offset);
+                eventIndexMem.putLong(Long.BYTES, offset + 1024);
+                eventIndexMem.close(false);
+                path.trimTo(pathLen);
 
-                // We hack the wale header's `maxTxn` so it's
-                // well outside what's both the `_event` and `_event.i` files.
-                eventMem.putInt(0, newMaxTxn);
-
-                if (!Os.isWindows()) {
-                    try (
-                            final Path waleIndexPath = new Path()
-                                    .of(configuration.getDbRoot())
-                                    .concat(tableToken)
-                                    .concat(WAL_NAME_BASE + 1)
-                                    .concat("0")
-                                    .concat(EVENT_INDEX_FILE_NAME)) {
-                        try (
-                                final MemoryMARW eventIndexMem = Vm.getCMARWInstance()
-                        ) {
-                            eventIndexMem.of(
-                                    engine.getConfiguration().getFilesFacade(),
-                                    waleIndexPath.$(),
-                                    configuration.getWalEventAppendPageSize(),
-                                    -1,
-                                    MemoryTag.MMAP_TABLE_WAL_WRITER,
-                                    CairoConfiguration.O_NONE,
-                                    Files.POSIX_MADV_RANDOM
-                            );
-
-                            // Extend the file with 0 content to simulate unflushed pages.
-                            eventIndexMem.putLong((newMaxTxn + 1) * Long.BYTES, 0);
-
-                            // Don't truncate!
-                            eventIndexMem.close(false);
-                        }
-
-                        final long newWaleIndexSize = engine.getConfiguration().getFilesFacade().length(waleIndexPath.$());
-                        Assert.assertTrue(newWaleIndexSize >= (newMaxTxn + 2) * Long.BYTES);
-                    }
+                try {
+                    walEventReader.of(path, 0);
+                    Assert.fail();
+                } catch (CairoException e) {
+                    TestUtils.assertContains(e.getFlyweightMessage(), "does not have txn with id 0");
+                    TestUtils.assertContains(e.getFlyweightMessage(), "eventFileSize=" + eventFileSize);
                 }
             }
-
-            drainWalQueue();
-
-            assertQuery(tableName)
-                    .noLeakCheck()
-                    .expectSize()
-                    .timestamp("ts")
-                    .returns("""
-                            a\tb\tts
-                            1\t\t1970-01-01T00:00:00.000000Z
-                            """);
         });
+    }
+
+    @Test
+    public void testWalEventReaderMaxTxnTooLarge() throws Exception {
+        // This test simulates the scenario where data was written via mmap,
+        // but not fully flushed to disk: the `_event` file has a `maxTxn` outside the index
+        // recorded in `_event.i`, and `_event.i` was extended with zeros (unflushed pages).
+        assertWalEventReaderMaxTxnTooLarge(true);
+    }
+
+    @Test
+    public void testWalEventReaderMaxTxnTooLargeShortIndexFile() throws Exception {
+        // Same as above, but `_event.i` is shorter than `maxTxn` requires. Mapping it to `maxTxn`
+        // used to succeed on POSIX and the read past EOF raised SIGBUS (InternalError).
+        assertWalEventReaderMaxTxnTooLarge(false);
     }
 
     @Test
@@ -7557,6 +7506,92 @@ public class WalWriterTest extends AbstractCairoTest {
     }
 
     // The out-of-order flag that the WAL event of the segment's only transaction carries.
+    private void assertWalEventReaderMaxTxnTooLarge(boolean zeroFillIndex) throws Exception {
+        assertMemoryLeak(() -> {
+            final String tableName = testName.getMethodName();
+            final TableToken tableToken = createWalTableWithOneCommittedRow(tableName);
+            final FilesFacade ff = engine.getConfiguration().getFilesFacade();
+            final int newMaxTxn = 200_000;
+            try (
+                    final Path segmentPath = new Path()
+                            .of(configuration.getDbRoot())
+                            .concat(tableToken)
+                            .concat(WAL_NAME_BASE + 1)
+                            .concat("0");
+                    final MemoryMARW eventMem = Vm.getCMARWInstance()
+            ) {
+                final int segmentPathLen = segmentPath.size();
+                Assert.assertTrue(Files.exists(segmentPath.concat(EVENT_FILE_NAME).$()));
+                eventMem.of(
+                        ff,
+                        segmentPath.$(),
+                        configuration.getWalEventAppendPageSize(),
+                        WALE_HEADER_SIZE,
+                        MemoryTag.MMAP_TABLE_WAL_WRITER,
+                        CairoConfiguration.O_NONE,
+                        Files.POSIX_MADV_RANDOM
+                );
+
+                // We hack the wale header's `maxTxn` so it's
+                // well outside what's both the `_event` and `_event.i` files.
+                eventMem.putInt(0, newMaxTxn);
+
+                segmentPath.trimTo(segmentPathLen).concat(EVENT_INDEX_FILE_NAME);
+                if (zeroFillIndex) {
+                    try (final MemoryMARW eventIndexMem = Vm.getCMARWInstance()) {
+                        eventIndexMem.of(
+                                ff,
+                                segmentPath.$(),
+                                configuration.getWalEventAppendPageSize(),
+                                -1,
+                                MemoryTag.MMAP_TABLE_WAL_WRITER,
+                                CairoConfiguration.O_NONE,
+                                Files.POSIX_MADV_RANDOM
+                        );
+
+                        // Extend the file with 0 content to simulate unflushed pages.
+                        eventIndexMem.putLong((newMaxTxn + 1) * Long.BYTES, 0);
+
+                        // Don't truncate!
+                        eventIndexMem.close(false);
+                    }
+                    Assert.assertTrue(ff.length(segmentPath.$()) >= (newMaxTxn + 2) * Long.BYTES);
+                } else {
+                    // Pages past the end of `_event.i` would raise SIGBUS when read via mmap.
+                    Assert.assertTrue(ff.length(segmentPath.$()) + 64 * Files.PAGE_SIZE < (newMaxTxn + 1) * Long.BYTES);
+                }
+            }
+
+            drainWalQueue();
+
+            assertQuery(tableName)
+                    .noLeakCheck()
+                    .expectSize()
+                    .timestamp("ts")
+                    .returns("""
+                            a\tb\tts
+                            1\t\t1970-01-01T00:00:00.000000Z
+                            """);
+        });
+    }
+
+    private TableToken createWalTableWithOneCommittedRow(String tableName) {
+        final TableModel model = new TableModel(configuration, tableName, PartitionBy.HOUR)
+                .col("a", ColumnType.INT)
+                .col("b", ColumnType.SYMBOL)
+                .timestamp("ts")
+                .wal();
+        final TableToken tableToken = createTable(model);
+        try (WalWriter walWriter = engine.getWalWriter(tableToken)) {
+            final TableWriter.Row row = walWriter.newRow(0);
+            row.putInt(0, 1);
+            row.append();
+            walWriter.commit();
+        }
+        engine.releaseInactive();
+        return tableToken;
+    }
+
     private static void assertWalEventOutOfOrder(TableToken token, String walName, int segmentId, long segmentRows, boolean isOutOfOrderExpected) {
         try (WalReader reader = engine.getWalReader(AllowAllSecurityContext.INSTANCE, token, walName, segmentId, segmentRows)) {
             final WalEventCursor eventCursor = reader.getWalEventCursor();

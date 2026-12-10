@@ -102,22 +102,24 @@ public class WalEventReader implements Closeable {
                 // N.B. `+ 2` same as above.
                 final long minEventIndexMapSize = (segmentTxn + 2L) * Long.BYTES;
 
+                // `maxTxn` can be ahead of what `_event.i` holds (the index was truncated or not persisted).
+                // Mapping past EOF succeeds on POSIX, but reading such a page raises SIGBUS, so never map more
+                // than the file holds: `readNonNegativeLong` then returns -1 for the missing entries.
+                // A negative length (stat failed) maps the whole file, which reports the error on open.
+                final long eventIndexFileSize = ff.length(path.trimTo(pathLen).concat(EVENT_INDEX_FILE_NAME).$());
                 try {
                     eventIndexMem.of(
                             ff,
                             path.trimTo(pathLen).concat(EVENT_INDEX_FILE_NAME).$(),
                             ff.getPageSize(),
-                            fullEventIndexMapSize,
+                            Math.min(fullEventIndexMapSize, eventIndexFileSize),
                             MemoryTag.MMAP_TABLE_WAL_READER,
                             CairoConfiguration.O_NONE,
                             Files.POSIX_MADV_RANDOM
                     );
                 } catch (CairoException _couldNotMapToMaxTxn) {
-                    // Windows-only code:
-                    // Mapping outside the file range is possible on non-windows platform.
-                    // If data is accessed, however, it would fail.
-                    // On windows, we'd observe an exception, for best effort we retry the mapping.
-                    // See `testWalEventReaderMaxTxnTooLarge`.
+                    // Best effort: map at least until the `segmentTxn` we want to read.
+                    // See `testWalEventReaderMaxTxnTooLarge*`.
                     eventIndexMem.of(
                             ff,
                             path.trimTo(pathLen).concat(EVENT_INDEX_FILE_NAME).$(),
@@ -155,7 +157,7 @@ public class WalEventReader implements Closeable {
                     // The `+ Integer.BYTES` here is to include the len-prefix of each `_event` entry.
                     if (offset < WALE_HEADER_SIZE || size < WALE_HEADER_SIZE + Integer.BYTES || offset >= size) {
                         final int errno = offset < 0 || size < 0 ? ff.errno() : 0;
-                        final long fileSize = ff.length(eventMem.getFd());
+                        final long fileSize = ff.length(eventIndexMem.getFd());
 
                         throw CairoException.critical(errno).put("segment ")
                                 .put(path).put(" does not have txn with id ").put(segmentTxn)
@@ -174,6 +176,16 @@ public class WalEventReader implements Closeable {
                     // We rely on this second entry to determine that we're done reading.
                     // As such, we need this extra `+ Integer.BYTES` here, or we would not be able to read it.
                     final long eventMapSize = size + Integer.BYTES;
+                    // Same as for `_event.i`: reading `_event` past EOF raises SIGBUS on POSIX.
+                    final long eventFileSize = ff.length(eventMem.getFd());
+                    if (eventMapSize > eventFileSize) {
+                        throw CairoException.critical(0).put("segment ")
+                                .put(path).put(" does not have txn with id ").put(segmentTxn)
+                                .put(", offset=").put(offset)
+                                .put(", eventFileSize=").put(eventFileSize)
+                                .put(", maxTxn=").put(maxTxn)
+                                .put(", size=").put(size);
+                    }
                     eventMem.extend(eventMapSize);
                     eventCursor.openOffset(offset);
                 } finally {

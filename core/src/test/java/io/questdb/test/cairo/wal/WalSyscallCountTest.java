@@ -566,7 +566,9 @@ public class WalSyscallCountTest extends AbstractCairoTest {
         // OS takes no advice (POSIX_MADV_RANDOM is -1), and it maps _event through the cache like the rest.
         final String eventMaps = io.questdb.std.Files.POSIX_MADV_RANDOM != -1 ? maps + " mmapNoCache=1" : String.valueOf(maps + 1);
         // A V2 apply pass also opens the sequencer part file "0".
-        return "calls: close=" + ((isV2 ? 11 : 10) + 2 * files) + " madvise=3 mmap=" + eventMaps
+        // The event reader checks the length of _event.i (by name) and of _event (by fd) before it maps
+        // them: a mapping past EOF succeeds on POSIX and its read raises SIGBUS.
+        return "calls: close=" + ((isV2 ? 11 : 10) + 2 * files) + " length=1 lengthByName=1 madvise=3 mmap=" + eventMaps
                 + " mremap=1" + msyncs + " munmap=" + (maps + 1) + " openRO=" + ((isV2 ? 6 : 5) + files)
                 + " readNonNegativeLong=3; opened: " + (isV2 ? "0=1 " : "") + "_event=1 _event.i=1 _txnlog=1 "
                 + (isVarSize ? "a.d=1 a.i=1 s.d=1 s.i=1 ts.d=1 v.d=1 vc.d=1 vc.i=1" : "ts.d=1 v.d=1");
