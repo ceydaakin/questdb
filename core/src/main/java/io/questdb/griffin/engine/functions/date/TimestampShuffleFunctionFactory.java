@@ -91,7 +91,16 @@ public class TimestampShuffleFunctionFactory implements FunctionFactory {
 
         @Override
         public long getTimestamp(Record rec) {
-            return start + rnd.nextPositiveLong() % (end - start);
+            // returns a value in [start, end), or start when the bounds are equal
+            final long range = end - start;
+            if (range > 0) {
+                return start + rnd.nextPositiveLong() % range;
+            }
+            if (range == 0) {
+                return start;
+            }
+            // end - start overflowed a signed long: treat it as unsigned
+            return start + Long.remainderUnsigned(rnd.nextLong(), range);
         }
 
         @Override

@@ -56,6 +56,39 @@ public class TimestampShuffleFunctionFactoryTest extends AbstractFunctionFactory
     }
 
     @Test
+    public void testEqualBounds() throws Exception {
+        call(1_000_000L, 1_000_000L).andInit(sqlExecutionContext).andAssertTimestamp(1_000_000L);
+        assertQuery("SELECT timestamp_shuffle('2024-01-01'::TIMESTAMP, '2024-01-01'::TIMESTAMP) FROM long_sequence(1)")
+                .noLeakCheck()
+                .expectSize()
+                .returns("""
+                        timestamp_shuffle
+                        2024-01-01T00:00:00.000000Z
+                        """);
+        assertQuery("SELECT timestamp_shuffle('2024-01-01'::DATE, '2024-01-01'::DATE) FROM long_sequence(1)")
+                .noLeakCheck()
+                .expectSize()
+                .returns("""
+                        timestamp_shuffle
+                        2024-01-01T00:00:00.000000Z
+                        """);
+    }
+
+    @Test
+    public void testRangeWiderThanLong() throws Exception {
+        // end - start overflows a signed long; values must still spread over [start, end), not just start and start + 1
+        sqlExecutionContext.setRandom(new Rnd());
+        assertQuery("SELECT min(ts) < 0 AND max(ts) > 0 spread FROM (SELECT timestamp_shuffle(-9_223_372_036_854_775_807, 9_223_372_036_854_775_807) ts FROM long_sequence(100))")
+                .noLeakCheck()
+                .noRandomAccess()
+                .expectSize()
+                .returns("""
+                        spread
+                        true
+                        """);
+    }
+
+    @Test
     public void testStartBeforeEnd() throws SqlException {
         call(0L, 1000000L).andInit(sqlExecutionContext).andAssertTimestamp(643856L);
     }
