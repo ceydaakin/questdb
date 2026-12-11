@@ -1438,7 +1438,12 @@ public final class WhereClauseParser implements Mutable {
                 return false;
             }
 
-            if ((Chars.equalsIgnoreCaseNc(columnName, model.keyColumn) && model.keySubQuery != null) || node.paramCount > 2) {
+            // the column is already keyed by a sub-query: leave this one in the filter
+            if (Chars.equalsIgnoreCaseNc(columnName, model.keyColumn) && model.keySubQuery != null) {
+                return false;
+            }
+
+            if (node.paramCount > 2) {
                 throw SqlException.$(node.position, "Multiple lambda expressions not supported");
             }
 

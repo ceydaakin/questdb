@@ -4564,14 +4564,46 @@ public class WhereClauseParserTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testTwoSameColLambdas() {
-        try {
-            modelOf("sym in (select * from xyz) and sym in (select * from kkk)");
-            Assert.fail("exception expected");
-        } catch (SqlException e) {
-            Assert.assertEquals(4, e.getPosition());
-            TestUtils.assertContains(e.getFlyweightMessage(), "Multiple lambda");
-        }
+    public void testTwoSameColLambdas() throws Exception {
+        // the first sub-query keys the column, the second stays in the filter
+        IntrinsicModel m = modelOf("sym in (select * from xyz) and sym in (select * from kkk)");
+        TestUtils.assertEquals("sym", m.keyColumn);
+        Assert.assertNotNull(m.keySubQuery);
+        Assert.assertNotNull(m.filter);
+        Assert.assertEquals(ExpressionNode.QUERY, m.filter.rhs.type);
+    }
+
+    @Test
+    public void testTwoSameColLambdasOnIndexedSymbolMatchUnindexed() throws Exception {
+        assertMemoryLeak(() -> {
+            final String[] indexes = {"", " INDEX", " INDEX TYPE POSTING", " INDEX TYPE POSTING INCLUDE (price)"};
+            for (int i = 0; i < indexes.length; i++) {
+                final String table = "t" + i + "_" + timestampType.getTypeName();
+                execute("CREATE TABLE " + table + " (ts TIMESTAMP, sym SYMBOL" + indexes[i] + ", price DOUBLE) TIMESTAMP(ts) PARTITION BY DAY");
+                execute("INSERT INTO " + table + " VALUES " +
+                        "('2024-01-01T09:00:00Z', 's1', 1.0), " +
+                        "('2024-01-01T08:00:00Z', 's2', 2.0), " +
+                        "('2024-01-02T10:00:00Z', 's3', 6.0)");
+                assertQuery("SELECT count_distinct(price) a0 FROM " + table + " " +
+                        "WHERE sym IN (SELECT CASE WHEN x % 2 = 0 THEN 's1' ELSE 's2' END FROM long_sequence(2) ORDER BY 1 LIMIT 2) " +
+                        "AND sym IN (SELECT CASE WHEN x % 2 = 0 THEN 's1' ELSE 's3' END FROM long_sequence(2) ORDER BY 1 LIMIT 2)")
+                        .noLeakCheck()
+                        .noRandomAccess()
+                        .expectSize()
+                        .returns("""
+                                a0
+                                1
+                                """);
+                assertQuery("SELECT sym, price FROM " + table + " " +
+                        "WHERE sym IN (SELECT 's1' FROM long_sequence(1) UNION ALL SELECT 's2' FROM long_sequence(1)) " +
+                        "AND sym IN (SELECT 's1' FROM long_sequence(1) UNION ALL SELECT 's3' FROM long_sequence(1))")
+                        .noLeakCheck()
+                        .returns("""
+                                sym\tprice
+                                s1\t1.0
+                                """);
+            }
+        });
     }
 
     @Test
