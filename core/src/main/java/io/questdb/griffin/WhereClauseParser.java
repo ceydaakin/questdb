@@ -1130,6 +1130,7 @@ public final class WhereClauseParser implements Mutable {
                                 }
 
                                 model.keyColumn = columnName;
+                                model.keySubQuery = null;
                                 clearKeys();
                                 clearExcludedKeys();
                                 resetNodes();
@@ -1612,6 +1613,7 @@ public final class WhereClauseParser implements Mutable {
                 tempKeyValueType.addAll(tempType);
                 allKeyValuesAreKnown = tmpAllKeyValuesAreKnown;
                 model.keyColumn = columnName;
+                model.keySubQuery = null;
                 keyNodes.add(node);
                 node.intrinsicValue = IntrinsicModel.TRUE;
                 return true;
@@ -2054,6 +2056,7 @@ public final class WhereClauseParser implements Mutable {
                                 }
 
                                 model.keyColumn = columnName;
+                                model.keySubQuery = null;
                                 clearKeys();
                                 clearExcludedKeys();
                                 resetNodes();
@@ -2210,6 +2213,7 @@ public final class WhereClauseParser implements Mutable {
                 clearAllKeys();
 
                 model.keyColumn = columnName;
+                model.keySubQuery = null;
                 keyExclNodes.add(notNode);
                 notNode.intrinsicValue = IntrinsicModel.TRUE;
 
