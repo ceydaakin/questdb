@@ -2926,6 +2926,46 @@ public class QwpIngressProcessorStateTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testCommitFailedOnMultibyteTableNameRejectsAndLogsIntact() throws Exception {
+        // A commit inside the append (cap 1) fails on a hard-suspended table whose name holds a
+        // character of each multibyte UTF-8 length. The rejection and the "commit failed" log
+        // line carry the name intact, and the frame is rejected instead of left OK.
+        setProperty(PropertyKey.CAIRO_WAL_APPLY_SUSPENDED_WRITE_DENIED, "true");
+        assertMemoryLeak(() -> {
+            final String tableName = "qwp_é€🚀";
+            execute("CREATE TABLE \"" + tableName + "\" (val INT, timestamp TIMESTAMP) TIMESTAMP(timestamp) PARTITION BY DAY WAL");
+            final TableToken tableToken = engine.verifyTableName(tableName);
+            final LogCapture capture = new LogCapture();
+            capture.start();
+            QwpIngressProcessorState state = new QwpIngressProcessorState(1024, 4096, engine, lineConfigWithCap(1));
+            try {
+                state.of(1, AllowAllSecurityContext.INSTANCE);
+                // The first row caches the table's writer, so the next row's commit is the
+                // one that meets the suspension.
+                addEncodedRow(state, tableName, 1, (byte) 0);
+                state.processMessage();
+                Assert.assertTrue(state.getErrorText(), state.isOk());
+                state.clear();
+
+                execute("ALTER TABLE \"" + tableName + "\" SUSPEND WAL");
+                addEncodedRow(state, tableName, 2, (byte) 0);
+                state.processMessage();
+
+                final String error = "table is suspended [dirName=" + tableToken.getDirName()
+                        + ", tableName=" + tableName + ']';
+                Assert.assertFalse("a failed commit must reject the frame", state.isOk());
+                TestUtils.assertEquals(error, state.getErrorText());
+                capture.drain();
+                capture.assertLogged("] commit failed: " + error);
+            } finally {
+                state.onDisconnected();
+                state.close();
+                capture.stop();
+            }
+        });
+    }
+
+    @Test
     public void testClearFreesResourcesWhenRollbackThrows() throws Exception {
         // When tud.rollback() throws during clear(), the cache enters the
         // distressed path: it frees all TUDs without rolling back and clears

@@ -2442,7 +2442,7 @@ public class QwpIngressProcessorState implements QuietCloseable, ConnectionAware
             LOG.error().$('[').$(fd).$("] QWP v1 parse error: ").$safe(e.getFlyweightMessage()).$();
             reject(statusForParseError(e.getErrorCode()), e.getFlyweightMessage(), fd);
         } else if (th instanceof CommitFailedException e) {
-            LOG.error().$('[').$(fd).$("] commit failed: ").$(e.getMessage()).$();
+            LOG.error().$('[').$(fd).$("] commit failed: ").$safe(e.getMessage()).$();
             tudCache.setDistressed();
             rejectCommitError(e.getReason());
         } else if (th instanceof CairoException e) {
