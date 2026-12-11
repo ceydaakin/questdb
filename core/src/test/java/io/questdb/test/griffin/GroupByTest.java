@@ -2009,6 +2009,68 @@ public class GroupByTest extends AbstractCairoTest {
     }
 
     @Test
+    public void testGroupByCursorSubQueryWorkerCopiesStartLeanUnderCoveringSymbolPattern() throws Exception {
+        // A LIKE on a symbol with a covering POSTING index keeps the residual filter inside the
+        // symbol-pattern filter, which compiles its own worker copies. Those copies take the
+        // owner's sub-query results over too, so their vectorized GROUP BYs must start lean as well.
+        assertMemoryLeak(() -> {
+            createCursorSubQueryTables();
+            execute("""
+                    CREATE TABLE t (
+                        sym SYMBOL INDEX TYPE POSTING INCLUDE (grp, v),
+                        grp SYMBOL,
+                        v INT,
+                        ts TIMESTAMP
+                    ) TIMESTAMP(ts) PARTITION BY DAY
+                    """);
+            execute("""
+                    INSERT INTO t VALUES
+                    ('aa', '10', 10, '2020-01-01T00:00'),
+                    ('ab', '20', 20, '2020-01-01T01:00'),
+                    ('ba', '20', 30, '2020-01-01T02:00'),
+                    ('aa', '7', 7, '2020-01-01T03:00')
+                    """);
+            final String innerScalar = "(SELECT m FROM (SELECT v, min(cts) m FROM tc2 GROUP BY v) ORDER BY m LIMIT 1)";
+            final String[] queries = {
+                    "SELECT sym, grp, v FROM t WHERE sym LIKE 'a%' AND grp IN (SELECT m::SYMBOL FROM (SELECT v, max(c1) m FROM tb2 GROUP BY v))",
+                    "SELECT count() c, sum(v) sv FROM t WHERE sym LIKE 'a%' AND grp IN (SELECT m::SYMBOL FROM (SELECT v, max(c1) m FROM tb2 WHERE rts > " + innerScalar + " GROUP BY v))",
+            };
+            final String[] expected = {
+                    """
+                    sym\tgrp\tv
+                    aa\t10\t10
+                    ab\t20\t20
+                    """,
+                    """
+                    c\tsv
+                    1\t20
+                    """,
+            };
+            final int[] capacities = {1024, 65_536};
+            final SqlExecutionContext context = TestUtils.createSqlExecutionCtx(engine, 4);
+            context.setParallelGroupByEnabled(true);
+            context.setParallelFilterEnabled(true);
+            final StringSink sink = new StringSink();
+            for (int i = 0; i < queries.length; i++) {
+                final long[] held = new long[capacities.length];
+                for (int c = 0; c < capacities.length; c++) {
+                    setProperty(PropertyKey.CAIRO_SQL_GROUPBY_MAP_CAPACITY, capacities[c]);
+                    final long before = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI);
+                    try (RecordCursorFactory factory = select(queries[i], context)) {
+                        sink.clear();
+                        try (RecordCursor cursor = factory.getCursor(context)) {
+                            println(factory.getMetadata(), cursor, sink);
+                        }
+                        TestUtils.assertEquals(queries[i], expected[i], sink);
+                        held[c] = Unsafe.getMemUsedByTag(MemoryTag.NATIVE_ROSTI) - before;
+                    }
+                }
+                Assert.assertEquals(queries[i], held[0], held[1]);
+            }
+        });
+    }
+
+    @Test
     public void testGroupByDuplicateColumn() throws Exception {
         assertQuery("select key1 as k1, key2 as k2, count(*) from t group by k2, k1, k2 order by 1, 2")
                 .ddl("create table t as ( select x%2 key1, x%4 key2, x as value from long_sequence(10));")

@@ -3158,6 +3158,7 @@ public class SqlCodeGenerator implements Mutable, Closeable {
         final ObjList<Function> workerFilters = new ObjList<>();
         Function workerProvider = null;
         Function workerResidual = null;
+        workerCopyDepth++;
         try {
             for (int i = 0; i < sharedQueryWorkerCount; i++) {
                 restoreWhereClause(providerExpression);
@@ -3186,6 +3187,8 @@ public class SqlCodeGenerator implements Mutable, Closeable {
             Misc.free(workerResidual, th);
             Misc.freeObjList(workerFilters, th);
             throw th;
+        } finally {
+            workerCopyDepth--;
         }
         return workerFilters;
     }
